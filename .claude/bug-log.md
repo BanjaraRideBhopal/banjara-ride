@@ -414,4 +414,27 @@ Profit on the Accounts page now includes GST and Parking collected across all ve
 
 ---
 
-*Last updated: 2026-11-17*
+## BUG-015 — Editing a vehicle's parking charge or owner % retroactively changed past months' figures
+
+**Status:** Fixed
+**Found:** 2026-12-08 (reported by team)
+**Files:** `src/utils/vendorRevenue.js`, `src/pages/VendorPayouts.js`, `src/pages/Accounts.js`
+
+### What happened
+Team reported that changing a vehicle's parking charge or owner-share % also changed already-closed past months' Owner Amt / BJ Earn / Profit figures — not just the current/future ones intended.
+
+### Root cause
+`computeVendorRow()` read `vv.parking_charge`/`vv.owner_share_pct` straight off the `vendor_vehicles` row every time it was called, for any month — there was no record of what those values used to be. Every other input to the formula is naturally month-scoped (Credit and Maintenance are queried fresh per month by date; GST is just a fixed 6% derived from Credit; Deduction is already baked into Credit at booking-close time), but parking charge and owner % were plain "current settings" with no history, so a today's-date edit reached backward into every past month's recomputation too.
+
+### Fix
+Added `vendor_vehicle_rate_history` (`vendor_vehicle_id`, `owner_share_pct`, `parking_charge`, `effective_from DATE`) — one row per rate change, seeded with a `2026-01-01`-dated baseline row per existing `vendor_vehicles` row so the migration itself changed nothing on screen. `computeVendorRow()` gained an optional 4th `rate` param; new `resolveRate(rateHistory, asOfDate)` picks the latest history row with `effective_from` on or before the month being calculated. `VendorPayouts.js`'s statement and `Accounts.js`'s Profit/Per-Vehicle-Earn table (for the selected month) and vendor-rent trend chart (independently, per trend month) now resolve rates this way. The Vendor Vehicles edit form gained an "Effective From" date field (default today); saving inserts a new history row dated from it, alongside the existing `vendor_vehicles` UPDATE (kept as the "current" cached display value).
+
+### Why it occurred
+Phase 15 modeled parking charge and owner % as simple mutable settings, the same shape as e.g. a vendor's phone number — reasonable for most fields, but wrong for anything that feeds a financial calculation across multiple months. The bug only surfaced once someone actually edited a live vehicle's rate after real booking history existed under the old rate.
+
+### Flow impact
+Past months' statements and Profit figures are now stable once closed, regardless of later vehicle-setting edits. A backdated "Effective From" also doubles as a way to deliberately correct a past month's rate, though that wasn't the primary ask. `VendorPayouts.js`'s Vendor Vehicles table gained an "Effective From" column (input only, no change to the read-only display columns).
+
+---
+
+*Last updated: 2026-12-08*

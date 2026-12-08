@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
-import { buildCreditByReg, buildMaintenanceByVehicleId, computeVendorRow } from '../utils/vendorRevenue';
+import { buildCreditByReg, buildMaintenanceByVehicleId, buildRateHistoryByVVId, resolveRate, computeVendorRow } from '../utils/vendorRevenue';
 import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Cell,
 } from 'recharts';
@@ -57,6 +57,7 @@ export default function Accounts({ profile, setActivePage }) {
   const [expensesMonth, setExpensesMonth] = useState([]);
   const [incomeWindow, setIncomeWindow] = useState([]);
   const [vendorVehicles, setVendorVehicles] = useState([]);
+  const [rateHistory, setRateHistory] = useState([]);
   const [bookingsMonth, setBookingsMonth] = useState([]);
   const [maintenanceMonth, setMaintenanceMonth] = useState([]);
   const [bookingsWindow, setBookingsWindow] = useState([]);
@@ -87,6 +88,7 @@ export default function Accounts({ profile, setActivePage }) {
       { data: expData },
       { data: incData },
       { data: vvData },
+      { data: rateHistoryData },
       { data: bkMonthData },
       { data: maintMonthData },
       { data: bkWindowData },
@@ -96,6 +98,7 @@ export default function Accounts({ profile, setActivePage }) {
       supabase.from('expenses').select('*, expense_categories(name)').gte('expense_date', start).lte('expense_date', end),
       supabase.from('income_records').select('*').gte('income_date', windowStart).lte('income_date', windowEnd).limit(10000),
       supabase.from('vendor_vehicles').select('*, vehicles(id, registration_number, vehicle_type_id, vehicle_types(name)), vendors(name)').eq('active', true),
+      supabase.from('vendor_vehicle_rate_history').select('*'),
       // Dedicated single-month fetch for the Profit panel / Per Vehicle Earn table — these must be
       // exact. Never reuse the wider trend-chart window for them: a 6-month window can (and does,
       // at this business's booking volume) exceed Supabase's default 1000-row response cap, which
@@ -113,6 +116,7 @@ export default function Accounts({ profile, setActivePage }) {
     setExpensesMonth(expData || []);
     setIncomeWindow(incData || []);
     setVendorVehicles((vvData || []).filter(vv => vv.vehicles));
+    setRateHistory(rateHistoryData || []);
     setBookingsMonth(bkMonthData || []);
     setMaintenanceMonth(maintMonthData || []);
     setBookingsWindow(bkWindowData || []);
@@ -126,11 +130,14 @@ export default function Accounts({ profile, setActivePage }) {
   // ── Per-vehicle BJ Earn for the selected month (profit panel + item 5) ──
   // Uses the dedicated single-month fetch (bookingsMonth/maintenanceMonth), not the wider
   // trend-chart window — see the loadAll() comment for why.
+  // rate resolves parking/% as of THIS month (not today's current value) so editing a vehicle's
+  // settings never changes an already-passed month's figures — see vendorRevenue.js resolveRate.
   const creditByRegThisMonth = buildCreditByReg(bookingsMonth);
   const maintenanceByVehicleIdThisMonth = buildMaintenanceByVehicleId(maintenanceMonth);
+  const rateHistoryByVVId = buildRateHistoryByVVId(rateHistory);
   const perVehicleRows = vendorVehicles.map(vv => ({
     vv,
-    calc: computeVendorRow(vv, creditByRegThisMonth, maintenanceByVehicleIdThisMonth),
+    calc: computeVendorRow(vv, creditByRegThisMonth, maintenanceByVehicleIdThisMonth, resolveRate(rateHistoryByVVId[vv.id], monthEnd) || vv),
   })).sort((a, b) => b.calc.bjEarn - a.calc.bjEarn);
 
   // ── Income split for the selected month ──
@@ -156,13 +163,14 @@ export default function Accounts({ profile, setActivePage }) {
   }));
 
   // ── Item 2: rent paid to vendor per month (trend) ──
+  // Each trend month resolves its own parking/% as of that month's end, same as perVehicleRows above.
   const vendorRentTrend = months.map(mo => {
     const { start: mStart, end: mEnd } = monthRange(mo);
     const bk = bookingsWindow.filter(b => b.booking_date >= mStart && b.booking_date <= mEnd);
     const mt = maintenanceWindow.filter(m => m.expense_date >= mStart && m.expense_date <= mEnd);
     const credit = buildCreditByReg(bk);
     const maint = buildMaintenanceByVehicleId(mt);
-    const value = vendorVehicles.reduce((s, vv) => s + computeVendorRow(vv, credit, maint).ownerAmt, 0);
+    const value = vendorVehicles.reduce((s, vv) => s + computeVendorRow(vv, credit, maint, resolveRate(rateHistoryByVVId[vv.id], mEnd) || vv).ownerAmt, 0);
     return { month: mo, value };
   });
 

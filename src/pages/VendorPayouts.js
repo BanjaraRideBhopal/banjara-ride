@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
-import { buildCreditByReg, buildMaintenanceByVehicleId, computeVendorRow } from '../utils/vendorRevenue';
+import { buildCreditByReg, buildMaintenanceByVehicleId, buildRateHistoryByVVId, resolveRate, computeVendorRow } from '../utils/vendorRevenue';
 
 function getCurrentMonth() {
   const d = new Date();
@@ -19,8 +19,13 @@ function formatINR(n) {
   return Math.round(n || 0).toLocaleString('en-IN');
 }
 
+function getCurrentDate() {
+  const d = new Date();
+  return `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
+}
+
 const emptyVendorForm = { name: '', phone: '', notes: '' };
-const emptyVVForm = { vendor_id: '', owner_share_pct: '', parking_charge: '', attached_date: '', active: 'true' };
+const emptyVVForm = { vendor_id: '', owner_share_pct: '', parking_charge: '', attached_date: '', active: 'true', effective_from: '' };
 
 export default function VendorPayouts({ profile, setActivePage }) {
   const [month, setMonth] = useState(getCurrentMonth());
@@ -30,6 +35,7 @@ export default function VendorPayouts({ profile, setActivePage }) {
 
   const [vendors, setVendors] = useState([]);
   const [vendorVehicles, setVendorVehicles] = useState([]);
+  const [rateHistory, setRateHistory] = useState([]);
   const [bookings, setBookings] = useState([]);
   const [expenses, setExpenses] = useState([]);
 
@@ -50,9 +56,10 @@ export default function VendorPayouts({ profile, setActivePage }) {
     setError('');
     const { start, end } = monthRange(month);
 
-    const [{ data: vendorsData, error: vErr }, { data: vvData }, { data: bookingsData }, { data: expensesData }] = await Promise.all([
+    const [{ data: vendorsData, error: vErr }, { data: vvData }, { data: rateHistoryData }, { data: bookingsData }, { data: expensesData }] = await Promise.all([
       supabase.from('vendors').select('*').order('name'),
       supabase.from('vendor_vehicles').select('*, vehicles(id, registration_number, vehicle_type_id, vehicle_types(name)), vendors(name)'),
+      supabase.from('vendor_vehicle_rate_history').select('*'),
       supabase.from('bookings').select('vehicle_number, final_rent, booking_date, status').eq('status', 'end').gte('booking_date', start).lte('booking_date', end),
       supabase.from('maintenance_expenses').select('vehicle_id, amount, expense_date').gte('expense_date', start).lte('expense_date', end),
     ]);
@@ -60,15 +67,23 @@ export default function VendorPayouts({ profile, setActivePage }) {
     if (vErr) setError('Failed to load vendor payouts: ' + vErr.message);
     setVendors(vendorsData || []);
     setVendorVehicles(vvData || []);
+    setRateHistory(rateHistoryData || []);
     setBookings(bookingsData || []);
     setExpenses(expensesData || []);
     setLoading(false);
   }
 
   // ── Statement calculation ──────────────────────────
+  // Resolves each vehicle's parking charge / owner share % as of the SELECTED month (not today's
+  // current value), so editing a vehicle's settings never changes an already-passed month's figures.
   const creditByReg = buildCreditByReg(bookings);
   const maintenanceByVehicleId = buildMaintenanceByVehicleId(expenses);
-  function computeRow(vv) { return computeVendorRow(vv, creditByReg, maintenanceByVehicleId); }
+  const rateHistoryByVVId = buildRateHistoryByVVId(rateHistory);
+  const monthEnd = monthRange(month).end;
+  function computeRow(vv) {
+    const rate = resolveRate(rateHistoryByVVId[vv.id], monthEnd) || vv;
+    return computeVendorRow(vv, creditByReg, maintenanceByVehicleId, rate);
+  }
 
   const activeVV = vendorVehicles.filter(vv => vv.active && vv.vehicles);
   const filteredVV = vendorFilter === 'all' ? activeVV : activeVV.filter(vv => String(vv.vendor_id) === vendorFilter);
@@ -131,22 +146,35 @@ export default function VendorPayouts({ profile, setActivePage }) {
       parking_charge: String(vv.parking_charge),
       attached_date: vv.attached_date || '',
       active: String(vv.active),
+      effective_from: getCurrentDate(),
     });
   }
 
   async function saveEditVV(id) {
     const pctNum = parseFloat(editVVForm.owner_share_pct);
     if (isNaN(pctNum) || pctNum < 0 || pctNum > 100) { alert('Owner share % must be between 0 and 100'); return; }
+    if (!editVVForm.effective_from) { alert('Effective From date is required'); return; }
     setSaving(true);
     setError('');
+    const newPct = pctNum / 100;
+    const newParking = parseFloat(editVVForm.parking_charge) || 0;
     const { error: err } = await supabase.from('vendor_vehicles').update({
       vendor_id: parseInt(editVVForm.vendor_id),
-      owner_share_pct: pctNum / 100,
-      parking_charge: parseFloat(editVVForm.parking_charge) || 0,
+      owner_share_pct: newPct,
+      parking_charge: newParking,
       attached_date: editVVForm.attached_date || null,
       active: editVVForm.active === 'true',
     }).eq('id', id);
-    if (err) setError(err.message);
+    if (err) { setError(err.message); setSaving(false); return; }
+    // Record the new parking/% with the date it takes effect, so past months keep resolving to
+    // whatever was active at the time instead of this new value (see vendorRevenue.js resolveRate).
+    const { error: histErr } = await supabase.from('vendor_vehicle_rate_history').insert({
+      vendor_vehicle_id: id,
+      owner_share_pct: newPct,
+      parking_charge: newParking,
+      effective_from: editVVForm.effective_from,
+    });
+    if (histErr) setError(histErr.message);
     else { setEditingVVId(null); await loadAll(); }
     setSaving(false);
   }
@@ -332,7 +360,7 @@ export default function VendorPayouts({ profile, setActivePage }) {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead>
-              <tr>{['Reg. No.', 'Vehicle Type', 'Vendor', 'Owner %', 'Parking ₹', 'Attached Date', 'Status', 'Edit'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
+              <tr>{['Reg. No.', 'Vehicle Type', 'Vendor', 'Owner %', 'Parking ₹', 'Effective From', 'Attached Date', 'Status', 'Edit'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
             </thead>
             <tbody>
               {allVVSorted.map((vv, i) => {
@@ -353,6 +381,9 @@ export default function VendorPayouts({ profile, setActivePage }) {
                     </td>
                     <td style={tdStyle}>
                       {editing ? <input type="number" value={editVVForm.parking_charge} onChange={e => setEditVVForm(p => ({ ...p, parking_charge: e.target.value }))} style={{ ...input, width: '80px' }} /> : `₹${formatINR(vv.parking_charge)}`}
+                    </td>
+                    <td style={tdStyle}>
+                      {editing ? <input type="date" value={editVVForm.effective_from} onChange={e => setEditVVForm(p => ({ ...p, effective_from: e.target.value }))} style={{ ...input, width: '140px' }} /> : '—'}
                     </td>
                     <td style={tdStyle}>
                       {editing ? <input type="date" value={editVVForm.attached_date} onChange={e => setEditVVForm(p => ({ ...p, attached_date: e.target.value }))} style={{ ...input, width: '140px' }} /> : (vv.attached_date || '—')}
