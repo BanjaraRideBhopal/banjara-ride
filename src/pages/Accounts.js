@@ -586,16 +586,18 @@ export default function Accounts({ profile, setActivePage }) {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead>
-              <tr>{['Vehicle Type', 'Reg. No.', 'Vendor', 'BJ Earn ₹'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
+              <tr>{['Vehicle Type', 'Reg. No.', 'Vendor', 'Parking ₹', 'Owner %', 'BJ Earn ₹'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
             </thead>
             <tbody>
               {perVehicleRows.length === 0 ? (
-                <tr><td colSpan={4} style={{ padding: '30px', textAlign: 'center', color: '#999' }}>{loading ? 'Loading...' : 'No active vendor vehicles.'}</td></tr>
+                <tr><td colSpan={6} style={{ padding: '30px', textAlign: 'center', color: '#999' }}>{loading ? 'Loading...' : 'No active vendor vehicles.'}</td></tr>
               ) : perVehicleRows.map(({ vv, calc }) => (
                 <tr key={vv.id} style={{ borderBottom: '1px solid #eee' }}>
                   <td style={tdStyle}>{vv.vehicles.vehicle_types?.name || '—'}</td>
                   <td style={{ ...tdStyle, fontWeight: '600' }}>{vv.vehicles.registration_number}</td>
                   <td style={tdStyle}>{vv.vendors?.name || '—'}</td>
+                  <td style={tdStyle}>₹{formatINR(calc.parking)}</td>
+                  <td style={tdStyle}>{Math.round(calc.pct * 100)}%</td>
                   <td style={{ ...tdStyle, fontWeight: '600', color: '#1a56a0' }}>₹{formatINR(calc.bjEarn)}</td>
                 </tr>
               ))}
