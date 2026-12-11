@@ -19,13 +19,8 @@ function formatINR(n) {
   return Math.round(n || 0).toLocaleString('en-IN');
 }
 
-function getCurrentDate() {
-  const d = new Date();
-  return `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
-}
-
 const emptyVendorForm = { name: '', phone: '', notes: '' };
-const emptyVVForm = { vendor_id: '', owner_share_pct: '', parking_charge: '', attached_date: '', active: 'true', effective_from: '' };
+const emptyVVForm = { vendor_id: '', attached_date: '', active: 'true' };
 
 export default function VendorPayouts({ profile, setActivePage }) {
   const [month, setMonth] = useState(getCurrentMonth());
@@ -46,6 +41,9 @@ export default function VendorPayouts({ profile, setActivePage }) {
 
   const [editingVVId, setEditingVVId] = useState(null);
   const [editVVForm, setEditVVForm] = useState(emptyVVForm);
+
+  const [monthlyRateForm, setMonthlyRateForm] = useState({});
+  const [savingRateId, setSavingRateId] = useState(null);
 
   const [saving, setSaving] = useState(false);
 
@@ -83,6 +81,38 @@ export default function VendorPayouts({ profile, setActivePage }) {
   function computeRow(vv) {
     const rate = resolveRate(rateHistoryByVVId[vv.id], monthEnd) || vv;
     return computeVendorRow(vv, creditByReg, maintenanceByVehicleId, rate);
+  }
+
+  // Monthly Rates grid: pre-fill each vehicle's Owner % / Parking ₹ with whatever is already
+  // resolved for the selected month, so staff only need to touch the ones that actually changed.
+  useEffect(() => {
+    const form = {};
+    vendorVehicles.forEach(vv => {
+      const rate = resolveRate(rateHistoryByVVId[vv.id], monthEnd) || vv;
+      form[vv.id] = {
+        pct: String(Math.round((parseFloat(rate.owner_share_pct) || 0) * 100)),
+        parking: String(rate.parking_charge),
+      };
+    });
+    setMonthlyRateForm(form);
+  }, [vendorVehicles, rateHistory, month]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function saveMonthlyRate(vvId) {
+    const row = monthlyRateForm[vvId];
+    const pctNum = parseFloat(row.pct);
+    if (isNaN(pctNum) || pctNum < 0 || pctNum > 100) { alert('Owner share % must be between 0 and 100'); return; }
+    const parkingNum = parseFloat(row.parking) || 0;
+    setSavingRateId(vvId);
+    setError('');
+    const { error: err } = await supabase.from('vendor_vehicle_rate_history').upsert({
+      vendor_vehicle_id: vvId,
+      owner_share_pct: pctNum / 100,
+      parking_charge: parkingNum,
+      effective_from: monthRange(month).start,
+    }, { onConflict: 'vendor_vehicle_id,effective_from' });
+    if (err) setError(err.message);
+    else await loadAll();
+    setSavingRateId(null);
   }
 
   const activeVV = vendorVehicles.filter(vv => vv.active && vv.vehicles);
@@ -142,39 +172,20 @@ export default function VendorPayouts({ profile, setActivePage }) {
     setEditingVVId(vv.id);
     setEditVVForm({
       vendor_id: String(vv.vendor_id),
-      owner_share_pct: String(Math.round((parseFloat(vv.owner_share_pct) || 0) * 100)),
-      parking_charge: String(vv.parking_charge),
       attached_date: vv.attached_date || '',
       active: String(vv.active),
-      effective_from: getCurrentDate(),
     });
   }
 
   async function saveEditVV(id) {
-    const pctNum = parseFloat(editVVForm.owner_share_pct);
-    if (isNaN(pctNum) || pctNum < 0 || pctNum > 100) { alert('Owner share % must be between 0 and 100'); return; }
-    if (!editVVForm.effective_from) { alert('Effective From date is required'); return; }
     setSaving(true);
     setError('');
-    const newPct = pctNum / 100;
-    const newParking = parseFloat(editVVForm.parking_charge) || 0;
     const { error: err } = await supabase.from('vendor_vehicles').update({
       vendor_id: parseInt(editVVForm.vendor_id),
-      owner_share_pct: newPct,
-      parking_charge: newParking,
       attached_date: editVVForm.attached_date || null,
       active: editVVForm.active === 'true',
     }).eq('id', id);
-    if (err) { setError(err.message); setSaving(false); return; }
-    // Record the new parking/% with the date it takes effect, so past months keep resolving to
-    // whatever was active at the time instead of this new value (see vendorRevenue.js resolveRate).
-    const { error: histErr } = await supabase.from('vendor_vehicle_rate_history').insert({
-      vendor_vehicle_id: id,
-      owner_share_pct: newPct,
-      parking_charge: newParking,
-      effective_from: editVVForm.effective_from,
-    });
-    if (histErr) setError(histErr.message);
+    if (err) setError(err.message);
     else { setEditingVVId(null); await loadAll(); }
     setSaving(false);
   }
@@ -282,6 +293,45 @@ export default function VendorPayouts({ profile, setActivePage }) {
         )}
       </div>
 
+      {/* MONTHLY RATES — set each vehicle's Owner % / Parking ₹ for the month selected above.
+          Pre-filled with whatever already applies to that month; only edit the ones that changed. */}
+      <div className="br-form-card">
+        <h2 style={{ marginBottom: '4px', color: '#1a56a0', fontSize: '18px' }}>Monthly Rates — {month}</h2>
+        <p style={{ color: '#666', fontSize: '13px', marginBottom: '16px' }}>
+          Set Owner % and Parking ₹ for this month. A vehicle you don't touch keeps using its last saved rate.
+        </p>
+        <div style={{ overflowX: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+            <thead>
+              <tr>{['Reg. No.', 'Vehicle Type', 'Vendor', 'Owner %', 'Parking ₹', 'Save'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
+            </thead>
+            <tbody>
+              {allVVSorted.filter(vv => vv.active).map((vv, i) => {
+                const row = monthlyRateForm[vv.id] || { pct: '', parking: '' };
+                return (
+                  <tr key={vv.id} style={{ borderBottom: '1px solid #eee', background: i % 2 === 0 ? 'white' : '#f9f9f9' }}>
+                    <td style={{ ...tdStyle, fontWeight: '600' }}>{vv.vehicles?.registration_number || '—'}</td>
+                    <td style={tdStyle}>{vv.vehicles?.vehicle_types?.name || '—'}</td>
+                    <td style={tdStyle}>{vv.vendors?.name || '—'}</td>
+                    <td style={tdStyle}>
+                      <input type="number" value={row.pct} onChange={e => setMonthlyRateForm(p => ({ ...p, [vv.id]: { ...row, pct: e.target.value } }))} style={{ ...input, width: '70px' }} />
+                    </td>
+                    <td style={tdStyle}>
+                      <input type="number" value={row.parking} onChange={e => setMonthlyRateForm(p => ({ ...p, [vv.id]: { ...row, parking: e.target.value } }))} style={{ ...input, width: '90px' }} />
+                    </td>
+                    <td style={tdStyle}>
+                      <button onClick={() => saveMonthlyRate(vv.id)} disabled={savingRateId === vv.id} style={{ ...btnPrimary, padding: '5px 14px', fontSize: '12px', opacity: savingRateId === vv.id ? 0.7 : 1 }}>
+                        {savingRateId === vv.id ? '...' : 'Save'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {/* VENDOR MANAGEMENT */}
       <div className="br-form-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
@@ -360,7 +410,7 @@ export default function VendorPayouts({ profile, setActivePage }) {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead>
-              <tr>{['Reg. No.', 'Vehicle Type', 'Vendor', 'Owner %', 'Parking ₹', 'Effective From', 'Attached Date', 'Status', 'Edit'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
+              <tr>{['Reg. No.', 'Vehicle Type', 'Vendor', 'Attached Date', 'Status', 'Edit'].map(h => <th key={h} style={th}>{h}</th>)}</tr>
             </thead>
             <tbody>
               {allVVSorted.map((vv, i) => {
@@ -375,15 +425,6 @@ export default function VendorPayouts({ profile, setActivePage }) {
                           {vendors.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
                         </select>
                       ) : (vv.vendors?.name || '—')}
-                    </td>
-                    <td style={tdStyle}>
-                      {editing ? <input type="number" value={editVVForm.owner_share_pct} onChange={e => setEditVVForm(p => ({ ...p, owner_share_pct: e.target.value }))} style={{ ...input, width: '70px' }} /> : `${Math.round((parseFloat(vv.owner_share_pct) || 0) * 100)}%`}
-                    </td>
-                    <td style={tdStyle}>
-                      {editing ? <input type="number" value={editVVForm.parking_charge} onChange={e => setEditVVForm(p => ({ ...p, parking_charge: e.target.value }))} style={{ ...input, width: '80px' }} /> : `₹${formatINR(vv.parking_charge)}`}
-                    </td>
-                    <td style={tdStyle}>
-                      {editing ? <input type="date" value={editVVForm.effective_from} onChange={e => setEditVVForm(p => ({ ...p, effective_from: e.target.value }))} style={{ ...input, width: '140px' }} /> : '—'}
                     </td>
                     <td style={tdStyle}>
                       {editing ? <input type="date" value={editVVForm.attached_date} onChange={e => setEditVVForm(p => ({ ...p, attached_date: e.target.value }))} style={{ ...input, width: '140px' }} /> : (vv.attached_date || '—')}
